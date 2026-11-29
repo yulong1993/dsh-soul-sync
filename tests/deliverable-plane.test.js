@@ -80,7 +80,11 @@ function makeTornPngBuffer() {
 }
 
 function makeValidParquetBuffer(body = 'col1-data') {
-  return Buffer.concat([Buffer.from('PAR1', 'ascii'), Buffer.from(body, 'utf8'), Buffer.from('PAR1', 'ascii')]);
+  const rowData = Buffer.from(body, 'utf8');
+  const footerMeta = Buffer.from('parquet-meta', 'utf8');
+  const footerLen = Buffer.alloc(4);
+  footerLen.writeUInt32LE(footerMeta.length, 0);
+  return Buffer.concat([Buffer.from('PAR1', 'ascii'), rowData, footerMeta, footerLen, Buffer.from('PAR1', 'ascii')]);
 }
 
 function makeTornParquetBuffer() {

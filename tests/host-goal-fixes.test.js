@@ -32,8 +32,17 @@ import {
   isInstallWizardSession,
   shouldAutoSyncSession,
   buildNearFocusAnchorBlock,
+  buildWorkspaceReadyAssetsBlock,
+  recordSessionProducedFile,
 } from '../lib/session-plane.js';
-import { loadWorkspaceDeliverableState } from '../lib/deliverable-plane.js';
+import {
+  loadWorkspaceDeliverableState,
+  recordDeliverableCandidate,
+  createActiveWorkspaceWatcher,
+  pushWorkspaceDeliverables,
+  pullWorkspaceDeliverables,
+} from '../lib/deliverable-plane.js';
+import { inspectWorkspaceFile, verifyContainerTrailer } from '../lib/artifact-worker.js';
 import { SoulSyncController, apply as applySoulSync } from '../lib/index.js';
 import { runCli } from '../bin/dsh-soul.js';
 
@@ -3093,4 +3102,628 @@ test('Self-updater guards: blocks git-to-tarball fallthrough corruption, detects
   });
   assert.equal(code, 0);
   assert.match(outLines.join(''), /\bupdate\b/);
+});
+
+function buildValidParquetBytes(payloadSize = 64) {
+  const body = Buffer.alloc(Math.max(8, payloadSize), 0x41);
+  const meta = Buffer.from('thrift-parquet-footer', 'utf8');
+  const footerLen = Buffer.alloc(4);
+  footerLen.writeUInt32LE(meta.length, 0);
+  return Buffer.concat([Buffer.from('PAR1', 'ascii'), body, meta, footerLen, Buffer.from('PAR1', 'ascii')]);
+}
+
+test('Structured sync #1 (P0-1 & P0-2): soft-cache vs hard-blacklist isolation, watcher flood circuit breaker, baseTree preservation, DuckDB WAL & ipynb secret guards', async () => {
+  const caseDir = path.join(TEST_TMP_ROOT, 'structured-sync-flood-and-cache');
+  const winHome = path.join(caseDir, 'win-home');
+  const macHome = path.join(caseDir, 'mac-home');
+  const vaultDir = path.join(caseDir, 'vault');
+  const winWs = path.join(caseDir, 'win-us-stocks');
+  const macWs = path.join(caseDir, 'mac-us-stocks');
+  await fs.mkdir(winWs, { recursive: true });
+  await fs.mkdir(macWs, { recursive: true });
+  await fs.mkdir(vaultDir, { recursive: true });
+
+  // 1. Container trailer & notebook secret & DuckDB WAL checks
+  const bogusParquet = Buffer.concat([
+    Buffer.from('PAR1', 'ascii'),
+    Buffer.from('rows', 'utf8'),
+    Buffer.from([0xff, 0xff, 0x00, 0x00]), // footerLen = 65535 > buf.length - 12
+    Buffer.from('PAR1', 'ascii'),
+  ]);
+  assert.equal(verifyContainerTrailer('outputs/data/bad.parquet', bogusParquet).ok, false);
+  assert.equal(verifyContainerTrailer('outputs/data/good.parquet', buildValidParquetBytes(128)).ok, true);
+
+  await fs.mkdir(path.join(winWs, 'outputs', 'scripts'), { recursive: true });
+  await fs.writeFile(
+    path.join(winWs, 'outputs', 'scripts', 'leak.ipynb'),
+    JSON.stringify({ cells: [{ cell_type: 'code', source: ['API_KEY = "sk-proj-1234567890abcdefghijklmnop"'] }] }),
+    'utf8',
+  );
+  const nbCheck = await inspectWorkspaceFile({
+    workspaceRoot: winWs,
+    relativePath: 'outputs/scripts/leak.ipynb',
+    minQuietMs: 0,
+  });
+  assert.equal(nbCheck.ok, false);
+  assert.equal(nbCheck.reason, 'secret-detected');
+  await fs.rm(path.join(winWs, 'outputs', 'scripts', 'leak.ipynb'), { force: true });
+
+  await fs.writeFile(path.join(winWs, 'outputs', 'working.duckdb'), 'duckdb-main-bytes', 'utf8');
+  await fs.writeFile(path.join(winWs, 'outputs', 'working.duckdb.wal'), 'active-wal-bytes', 'utf8');
+  const walCheck = await inspectWorkspaceFile({
+    workspaceRoot: winWs,
+    relativePath: 'outputs/working.duckdb',
+    minQuietMs: 0,
+  });
+  assert.equal(walCheck.ok, false);
+  assert.equal(walCheck.reason, 'db-wal-active');
+  assert.equal(walCheck.retryable, true);
+  await fs.rm(path.join(winWs, 'outputs', 'working.duckdb'), { force: true });
+  await fs.rm(path.join(winWs, 'outputs', 'working.duckdb.wal'), { force: true });
+
+  // 2. Soft cache dirs (`raw_cache/`, `tmp_sec5/`) auto-filtered on tool/watcher,
+  //    while `/soul keep raw_cache/sample.csv` (`manual`) & `outputs/raw_vs_adjusted/table.csv` SUCCEED on both Push & Pull!
+  await fs.mkdir(path.join(winWs, 'raw_cache'), { recursive: true });
+  await fs.mkdir(path.join(winWs, 'tmp_sec5'), { recursive: true });
+  await fs.mkdir(path.join(winWs, 'outputs', 'raw_vs_adjusted'), { recursive: true });
+  await fs.writeFile(path.join(winWs, 'raw_cache', 'auto_dump.json'), '{"raw":1}\n', 'utf8');
+  await fs.writeFile(path.join(winWs, 'raw_cache', 'sample.csv'), 'ticker,pe\nNVDA,35\n', 'utf8');
+  await fs.writeFile(path.join(winWs, 'tmp_sec5', 'filing.htm'), '<html>10-K</html>', 'utf8');
+  await fs.writeFile(path.join(winWs, 'outputs', 'raw_vs_adjusted', 'table.csv'), 'metric,val\nfcf,120\n', 'utf8');
+
+  const softToolRec = await recordDeliverableCandidate(winHome, 'us-stocks', winWs, 'raw_cache/auto_dump.json', 'tool');
+  assert.equal(softToolRec.recorded, false);
+  assert.equal(softToolRec.reason, 'soft-cache-dir');
+
+  const manualSoftRec = await recordDeliverableCandidate(winHome, 'us-stocks', winWs, 'raw_cache/sample.csv', 'manual');
+  assert.equal(manualSoftRec.recorded, true);
+
+  // 3. Seed an already-synced `etf_weights/already_synced.json` in `baseTree` BEFORE flooding `etf_weights/` with 40 `.json` dumps!
+  const winVault = new VaultStore({ vaultDir, deviceId: 'win-desk', platform: 'win32' });
+  const macVault = new VaultStore({ vaultDir, deviceId: 'mac-book', platform: 'darwin' });
+
+  await fs.mkdir(path.join(winWs, 'etf_weights'), { recursive: true });
+  await fs.writeFile(path.join(winWs, 'etf_weights', 'already_synced.json'), '{"keep":"in-basetree"}\n', 'utf8');
+  await recordDeliverableCandidate(winHome, 'us-stocks', winWs, 'etf_weights/already_synced.json', 'tool');
+
+  const pushSeed = await pushWorkspaceDeliverables({
+    dshHome: winHome,
+    vault: winVault,
+    workspaceId: 'us-stocks',
+    workspaceRoot: winWs,
+    deviceLabel: 'WinDesk',
+    minQuietMs: 0,
+  });
+  assert.ok(pushSeed.tree['etf_weights/already_synced.json'], 'Initial single json before flood is in baseTree');
+  assert.ok(pushSeed.tree['raw_cache/sample.csv'], '/soul keep file inside soft-cache dir must push');
+  assert.ok(pushSeed.tree['outputs/raw_vs_adjusted/table.csv'], 'raw_* subdir inside outputs/ must NEVER be filtered');
+
+  // Verify watcher flood circuit breaker caps raw dump callbacks at <= 30 even when 45 raw `.json` files burst in!
+  const watchedRaw = [];
+  const watcher = createActiveWorkspaceWatcher(winWs, async (relPosix) => {
+    watchedRaw.push(relPosix);
+    await recordDeliverableCandidate(winHome, 'us-stocks', winWs, relPosix, 'watcher');
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 80));
+    for (let i = 0; i < 45; i += 1) {
+      await fs.writeFile(path.join(winWs, 'etf_weights', `dump_${String(i).padStart(3, '0')}.json`), `{"idx":${i}}\n`, 'utf8');
+    }
+    // Also write a cleaned `.parquet` file inside the SAME flooded directory — must NOT be blocked!
+    await fs.writeFile(path.join(winWs, 'etf_weights', 'clean_summary.parquet'), buildValidParquetBytes(64));
+    await recordDeliverableCandidate(winHome, 'us-stocks', winWs, 'etf_weights/clean_summary.parquet', 'tool');
+    await new Promise((r) => setTimeout(r, 250));
+  } finally {
+    await watcher.close();
+  }
+  const rawWatchedCount = watchedRaw.filter((p) => p.endsWith('.json')).length;
+  assert.ok(rawWatchedCount <= 30, `Watcher flood breaker must cap raw .json callbacks at <=30 (got ${rawWatchedCount})`);
+
+  const pushAfterFlood = await pushWorkspaceDeliverables({
+    dshHome: winHome,
+    vault: winVault,
+    workspaceId: 'us-stocks',
+    workspaceRoot: winWs,
+    deviceLabel: 'WinDesk',
+    minQuietMs: 0,
+  });
+  assert.ok(pushAfterFlood.tree['etf_weights/already_synced.json'], 'Existing baseTree file must NOT be zombie-dropped during flood');
+  assert.equal(pushAfterFlood.tree['etf_weights/already_synced.json'].deleted, undefined);
+  assert.ok(pushAfterFlood.tree['etf_weights/clean_summary.parquet'], 'Non-raw .parquet sibling inside flooded dir must still upload');
+  assert.equal(pushAfterFlood.tree['etf_weights/dump_001.json'], undefined, 'Flooded raw .json dumps must NOT upload');
+  assert.ok(pushAfterFlood.floodSkippedDirs.some((d) => d.dir.toLowerCase() === 'etf_weights'));
+
+  const wsState = await loadWorkspaceDeliverableState(winHome, 'us-stocks');
+  assert.equal(wsState.trackedPaths['etf_weights/dump_001.json'], undefined, 'Flooded raw paths must be pruned from trackedPaths');
+
+  // Verify Peer Pull succeeds on `/soul keep raw_cache/sample.csv`!
+  const macPull = await pullWorkspaceDeliverables({
+    dshHome: macHome,
+    vault: macVault,
+    workspaceId: 'us-stocks',
+    workspaceRoot: macWs,
+  });
+  assert.equal(macPull.status, 'synced');
+  const pulledSample = await fs.readFile(path.join(macWs, 'raw_cache', 'sample.csv'), 'utf8');
+  assert.equal(pulledSample, 'ticker,pe\nNVDA,35\n');
+});
+
+test('Structured sync #2 (P0-3 & P1-1): unmapped 12MB Parquet + packedScripts channel, C13 script privacy, 30s step/end skip & mapping promotion seeding', async () => {
+  const caseDir = path.join(TEST_TMP_ROOT, 'structured-sync-unmapped-scripts');
+  const winHome = path.join(caseDir, 'win-home');
+  const macHome = path.join(caseDir, 'mac-home');
+  const vaultDir = path.join(caseDir, 'vault');
+  const winWs = path.join(caseDir, ' quant-research ');
+  const cleanWinWs = path.join(caseDir, 'quant-research');
+  const macMirrorRoot = path.join(caseDir, 'mac-mirrors');
+  await fs.mkdir(path.join(cleanWinWs, 'outputs', 'data'), { recursive: true });
+  await fs.mkdir(path.join(cleanWinWs, 'outputs', 'scripts'), { recursive: true });
+  await fs.mkdir(path.join(cleanWinWs, 'scripts', '__pycache__'), { recursive: true });
+  await fs.mkdir(macMirrorRoot, { recursive: true });
+  await fs.mkdir(vaultDir, { recursive: true });
+  void winWs;
+
+  // Write a 12 MB valid Parquet base table (> old 10MB limit, <= new 25MB limit!) + half-written torn Parquet
+  const bigParquet = buildValidParquetBytes(12 * 1024 * 1024);
+  await fs.writeFile(path.join(cleanWinWs, 'outputs', 'data', 'panel_12mb.parquet'), bigParquet);
+  await fs.writeFile(path.join(cleanWinWs, 'outputs', 'data', 'half_written.parquet'), Buffer.from('PAR1incomplete', 'ascii'));
+  await fs.writeFile(path.join(cleanWinWs, 'outputs', 'INDEX.md'), '运行环境依赖：pandas, pyarrow\n- outputs/data/panel_12mb.parquet\n', 'utf8');
+  await fs.writeFile(path.join(cleanWinWs, 'outputs', 'scripts', '02_analyze.py'), 'from pathlib import Path\nOUTPUTS_DIR = Path(__file__).resolve().parent.parent\n', 'utf8');
+
+  // Top-level `scripts/`: public script (`01_clean.py`), excluded-session script (`private_alpha.py`), and ignored `.pyc` / `.pkl`
+  await fs.writeFile(path.join(cleanWinWs, 'scripts', '01_clean.py'), 'print("clean base table")\n', 'utf8');
+  await fs.writeFile(path.join(cleanWinWs, 'scripts', 'private_alpha.py'), 'print("private excluded session")\n', 'utf8');
+  await fs.writeFile(path.join(cleanWinWs, 'scripts', '__pycache__', '01_clean.cpython-312.pyc'), 'bytecode', 'utf8');
+  await fs.writeFile(path.join(cleanWinWs, 'scripts', 'model.pkl'), 'binary-pickle', 'utf8');
+  await fs.writeFile(path.join(cleanWinWs, 'outputs', 'cache.sqlite-wal'), 'wal-noise', 'utf8');
+
+  const t0 = Date.now() - 20_000;
+  await writeLocalSession(
+    winHome,
+    { type: 'session', version: 4, id: 'sess-public', createdAt: t0, cwd: cleanWinWs, isSeeded: false, delegationDepth: 0 },
+    [
+      { seq: 0, time: t0 + 100, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '清洗面板底表' }] } },
+      { seq: 1, time: t0 + 200, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已生成 12MB 净菜底表。' }] } } },
+    ],
+  );
+  await writeLocalSession(
+    winHome,
+    { type: 'session', version: 4, id: 'sess-excluded', createdAt: t0 + 50, cwd: cleanWinWs, isSeeded: false, delegationDepth: 0 },
+    [
+      { seq: 0, time: t0 + 60, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '私有策略测试' }] } },
+      { seq: 1, time: t0 + 70, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已写入 private_alpha.py' }] } } },
+    ],
+  );
+  await recordSessionProducedFile(winHome, 'sess-public', path.join(cleanWinWs, 'scripts', '01_clean.py'), cleanWinWs);
+  await recordSessionProducedFile(winHome, 'sess-excluded', path.join(cleanWinWs, 'scripts', 'private_alpha.py'), cleanWinWs);
+
+  await savePassphraseKey(winHome, 'parquet-pass-999');
+  await savePassphraseKey(macHome, 'parquet-pass-999');
+  await saveConfig(winHome, {
+    deviceId: 'win-quant',
+    deviceLabel: 'WinQuant',
+    platform: 'win32',
+    vaultDir,
+    encryptionEnabled: true,
+    excludedSessionIds: ['sess-excluded'],
+  });
+  await saveConfig(macHome, {
+    deviceId: 'mac-quant',
+    deviceLabel: 'MacQuant',
+    platform: process.platform,
+    vaultDir,
+    encryptionEnabled: true,
+    autoMirrorRoot: macMirrorRoot,
+  });
+
+  const winCtrl = new SoulSyncController(null, { dshHome: winHome, platform: 'win32', minQuietMs: 0, pollIntervalMs: 0 });
+  await winCtrl.reloadConfig();
+  const pushRes = await winCtrl.pushAll();
+  assert.equal(pushRes.ok, true);
+  assert.ok(
+    pushRes.skippedOutputs.some((s) => s.path === 'outputs/data/half_written.parquet' && s.reason === 'torn-container'),
+    'Half-written .parquet in unmapped outputs/ must be skipped as torn-container',
+  );
+  assert.equal(
+    pushRes.skippedOutputs.some((s) => s.path.endsWith('.sqlite-wal')),
+    false,
+    'P2-2: -wal transient files inside outputs/ must be silently ignored without yellow skippedOutputs warnings',
+  );
+
+  // Verify `payload.packedScripts` is separate from `payload.packedOutputs` and excludes C13 `private_alpha.py`!
+  const pubCommits = await winCtrl.vault.listCommits('session', { targetId: 'sess-public', onlySelf: true });
+  const latestPayload = pubCommits.commits[pubCommits.commits.length - 1].payload;
+  assert.deepEqual(
+    (latestPayload.packedOutputs ?? []).map((o) => o.relPosixPath).sort(),
+    ['INDEX.md', 'data/panel_12mb.parquet', 'scripts/02_analyze.py'].sort(),
+  );
+  assert.deepEqual(
+    (latestPayload.packedScripts ?? []).map((s) => s.relPosixPath),
+    ['01_clean.py'],
+    'C13: excluded session script private_alpha.py and non-script .pkl/.pyc must NEVER leak into packedScripts',
+  );
+
+  // Verify 30s `step/end` (`skipUnmappedOutputs: true`) reuses prior packedOutputs/packedScripts without scanning new disk files!
+  await fs.writeFile(path.join(cleanWinWs, 'scripts', '03_new_during_step.py'), 'print("mid-step")\n', 'utf8');
+  const stepExport = await exportSessionClosure({
+    dshHome: winHome,
+    vault: winCtrl.vault,
+    sessionId: 'sess-public',
+    excludedSessionIds: ['sess-excluded'],
+    snapshot: {
+      header: { type: 'session', version: 4, id: 'sess-public', createdAt: t0, cwd: cleanWinWs, isSeeded: false, delegationDepth: 0 },
+      events: [
+        { seq: 0, time: t0 + 100, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '清洗面板底表' }] } },
+        { seq: 1, time: t0 + 200, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已生成 12MB 净菜底表。' }] } } },
+        { seq: 2, time: t0 + 300, type: 'step/end', data: { step: 1 } },
+      ],
+    },
+    skipUnmappedOutputs: true,
+  });
+  assert.deepEqual(
+    (stepExport.commit.payload.packedScripts ?? []).map((s) => s.relPosixPath),
+    ['01_clean.py'],
+    'step/end hot-path skip must carry forward previous packedScripts without scanning mid-turn disk files',
+  );
+  await winCtrl.dispose();
+
+  // Pull on Mac peer -> restores 12MB Parquet into `<mirror>/outputs/data/` and `01_clean.py` into `<mirror>/scripts/`!
+  const macCtrl = new SoulSyncController(null, { dshHome: macHome, platform: process.platform, minQuietMs: 0, pollIntervalMs: 0 });
+  await macCtrl.reloadConfig();
+  const pullRes = await macCtrl.pullAll();
+  assert.equal(pullRes.ok, true);
+
+  const mirroredWs = path.join(macMirrorRoot, 'quant-research');
+  const restoredParquet = await fs.readFile(path.join(mirroredWs, 'outputs', 'data', 'panel_12mb.parquet'));
+  assert.equal(restoredParquet.length, bigParquet.length);
+  const restoredCleanPy = await fs.readFile(path.join(mirroredWs, 'scripts', '01_clean.py'), 'utf8');
+  assert.equal(restoredCleanPy, 'print("clean base table")\n');
+  await assert.rejects(fs.stat(path.join(mirroredWs, 'outputs', 'scripts', '01_clean.py')));
+  await assert.rejects(fs.stat(path.join(mirroredWs, 'scripts', 'private_alpha.py')));
+
+  // Promoting `mirroredWs` to an explicit mapping seeds BOTH `outputs/data/panel_12mb.parquet` AND `scripts/01_clean.py` into `baseTree`!
+  const promotedPull = await pullWorkspaceDeliverables({
+    dshHome: macHome,
+    vault: macCtrl.vault,
+    workspaceId: 'quant-mapped',
+    workspaceRoot: mirroredWs,
+  });
+  assert.equal(promotedPull.conflicts.length, 0);
+  // Force state save via push to inspect seeded `baseTree`
+  const promotedPush = await pushWorkspaceDeliverables({
+    dshHome: macHome,
+    vault: macCtrl.vault,
+    workspaceId: 'quant-mapped',
+    workspaceRoot: mirroredWs,
+    deviceLabel: 'MacQuant',
+    minQuietMs: 0,
+  });
+  assert.ok(promotedPush.tree['outputs/data/panel_12mb.parquet']);
+  assert.ok(promotedPush.tree['scripts/01_clean.py'], 'Seeded baseTree from session-outputs-state must include scripts/01_clean.py');
+  await macCtrl.dispose();
+});
+
+test('Structured sync #3 (P1-3 & P1-4): cross-version AGENTS.md user-body merge (zero false conflict/ping-pong) & PreStep asset inventory vs pure-writing zero clutter', async () => {
+  const caseDir = path.join(TEST_TMP_ROOT, 'structured-sync-agents-and-prestep');
+  const winHome = path.join(caseDir, 'win-home');
+  const macHome = path.join(caseDir, 'mac-home');
+  const vaultDir = path.join(caseDir, 'vault');
+  const writingWs = path.join(caseDir, 'pure-writing-ws');
+  const dataWs = path.join(caseDir, 'data-research-ws');
+  await fs.mkdir(winHome, { recursive: true });
+  await fs.mkdir(macHome, { recursive: true });
+  await fs.mkdir(vaultDir, { recursive: true });
+  await fs.mkdir(path.join(writingWs, 'outputs'), { recursive: true });
+  await fs.mkdir(path.join(dataWs, 'outputs', 'data'), { recursive: true });
+  await fs.mkdir(path.join(dataWs, 'outputs', 'scripts'), { recursive: true });
+  await fs.mkdir(path.join(dataWs, 'scripts'), { recursive: true });
+
+  // 1. Pure writing workspace (`outputs/draft.md` only) -> `buildWorkspaceReadyAssetsBlock` MUST return '' (0 chars)!
+  await fs.writeFile(path.join(writingWs, 'outputs', 'draft.md'), '# 公众号初稿\n正文内容\n', 'utf8');
+  const emptyAssetsBlock = await buildWorkspaceReadyAssetsBlock(writingWs);
+  assert.equal(emptyAssetsBlock, '', 'Pure writing workspace must inject 0 chars of structured asset inventory');
+
+  // 2. Data research workspace -> concise inventory injected AFTER `baseMigLine` and BEFORE `focusBlock`!
+  await fs.writeFile(path.join(dataWs, 'outputs', 'INDEX.md'), '运行环境依赖：pandas, pyarrow\n', 'utf8');
+  await fs.writeFile(path.join(dataWs, 'outputs', 'data', 'nvda_margins.parquet'), buildValidParquetBytes(4096));
+  await fs.writeFile(path.join(dataWs, 'outputs', 'scripts', '02_plot_margins.py'), 'print("plot")\n', 'utf8');
+  await fs.writeFile(path.join(dataWs, 'scripts', 'helper.py'), 'print("helper")\n', 'utf8');
+  const readyBlock = await buildWorkspaceReadyAssetsBlock(dataWs);
+  assert.match(readyBlock, /【本机就绪净菜底表与脚本】/);
+  assert.match(readyBlock, /outputs\/INDEX\.md/);
+  assert.match(readyBlock, /outputs\/data\/nvda_margins\.parquet/);
+  assert.match(readyBlock, /outputs\/scripts\/02_plot_margins\.py/);
+  assert.match(readyBlock, /scripts\/helper\.py/);
+
+  // 3. Cross-version `AGENTS.md` sync: simulate an older peer publishing a legacy `:v1` block with SAME user body
+  await fs.writeFile(path.join(winHome, 'AGENTS.md'), '# 我的个人研究准则\n\n坚持第一性原理。\n', 'utf8');
+  await fs.writeFile(path.join(macHome, 'AGENTS.md'), '# 我的个人研究准则\n\n坚持第一性原理。\n', 'utf8');
+  await saveConfig(winHome, { deviceId: 'win-ag', deviceLabel: 'WinAg', platform: 'win32', vaultDir, encryptionEnabled: false });
+  await saveConfig(macHome, { deviceId: 'mac-ag', deviceLabel: 'MacAg', platform: 'darwin', vaultDir, encryptionEnabled: false });
+
+  // Simulate older v1 plugin commit from `old-peer` with legacy managed block text
+  const oldPeerVault = new VaultStore({ vaultDir, deviceId: 'old-peer', platform: 'darwin' });
+  const legacyAgentsText = [
+    '# 我的个人研究准则',
+    '',
+    '坚持第一性原理。',
+    '',
+    '<!-- dsh-soul-sync:cross-os-rules:v1 -->',
+    '## 旧版规则块（模拟尚未升级插件的另一台电脑）',
+    '1. 旧版条目',
+    '<!-- /dsh-soul-sync:cross-os-rules:v1 -->',
+    '',
+  ].join('\n');
+  const legacyBlob = await oldPeerVault.putBlob(Buffer.from(legacyAgentsText, 'utf8'));
+  await oldPeerVault.publishCommit('global', 'AGENTS.md', {
+    file: 'AGENTS.md',
+    sha256: legacyBlob.sha256,
+    storageKey: legacyBlob.storageKey,
+    size: legacyBlob.size,
+    deviceLabel: 'OldMac',
+  });
+
+  const winCtrl = new SoulSyncController(null, { dshHome: winHome, platform: 'win32', minQuietMs: 0, pollIntervalMs: 0 });
+  await winCtrl.reloadConfig();
+  const syncRes1 = await winCtrl.syncGlobalAgentsMd();
+  assert.equal(syncRes1.conflict, false, 'Identical user body with newer/older managed block must NEVER trigger false conflict');
+  assert.equal(syncRes1.published, false, 'Identical user body must NOT ping-pong publish over an older peer commit');
+  assert.equal(winCtrl._pendingAlerts.some((a) => a.kind === 'global-agents-conflict'), false);
+
+  // Now simulate Win editing user body -> publishes cleanly -> Mac pulls user body while keeping v2 managed block!
+  const curWinText = await fs.readFile(path.join(winHome, 'AGENTS.md'), 'utf8');
+  await fs.writeFile(path.join(winHome, 'AGENTS.md'), `# 新增估值纪律\n\n${curWinText}`, 'utf8');
+  const syncRes2 = await winCtrl.syncGlobalAgentsMd();
+  assert.equal(syncRes2.published, true);
+
+  const macCtrl = new SoulSyncController(null, { dshHome: macHome, platform: 'darwin', minQuietMs: 0, pollIntervalMs: 0 });
+  await macCtrl.reloadConfig();
+  const macSyncRes = await macCtrl.syncGlobalAgentsMd();
+  assert.equal(macSyncRes.conflict, false);
+  assert.equal(macSyncRes.pulled, true);
+  const syncedMacText = await fs.readFile(path.join(macHome, 'AGENTS.md'), 'utf8');
+  assert.match(syncedMacText, /# 新增估值纪律/);
+  assert.match(syncedMacText, /毛菜留本地、净菜随身走/);
+
+  // Verify ordering inside `handleAgentPreStep`: `baseMigLine` -> `assetsBlock` -> `focusBlock`!
+  const migSid = 'sess-asset-order';
+  const t0 = Date.now() - 10_000;
+  await writeLocalSession(
+    winHome,
+    { type: 'session', version: 4, id: migSid, createdAt: t0, cwd: dataWs, isSeeded: false, delegationDepth: 0 },
+    [
+      { seq: 0, time: t0 + 100, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '拆解 NVDA Q4 毛利率韧性' }] } },
+      { seq: 1, time: t0 + 200, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Blackwell 良率爬坡后毛利率中枢有望回到 73%。' }] } } },
+    ],
+  );
+  await winCtrl.pushAll();
+  await macCtrl.pullAll();
+
+  const macLocal = await scanLocalSessions(macHome);
+  const pulledRec = macLocal.get(migSid);
+  const preStepDec = await macCtrl.handleAgentPreStep(
+    {
+      agent: {
+        id: migSid,
+        session: {
+          id: migSid,
+          cwd: dataWs,
+          header: { ...pulledRec.header, cwd: dataWs },
+          snapshotEvents: () => pulledRec.events,
+        },
+      },
+      signal: new AbortController().signal,
+    },
+    async () => ({ kind: 'enter', messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: '把毛利率按季度重画一张图' }] }] }),
+  );
+  const injectedText = preStepDec.messages[1]?.content?.[0]?.text ?? '';
+  const idxMig = injectedText.indexOf('【跨设备接力备注】');
+  const idxAssets = injectedText.indexOf('【本机就绪净菜底表与脚本】');
+  const idxFocus = injectedText.indexOf('【当前紧邻主焦点（换机前最后一轮特写）】');
+  assert.ok(idxMig !== -1 && idxAssets !== -1 && idxFocus !== -1, `Expected all 3 blocks, got:\n${injectedText}`);
+  assert.ok(idxMig < idxAssets && idxAssets < idxFocus, 'Assets summary must sit strictly between baseMigLine and focusBlock');
+  // P0-1 regression check right inside #3: Win's `# 新增估值纪律` MUST still be intact after `winCtrl.pushAll()`!
+  assert.match(await fs.readFile(path.join(winHome, 'AGENTS.md'), 'utf8'), /# 新增估值纪律/);
+
+  await winCtrl.dispose();
+  await macCtrl.dispose();
+});
+
+test('Structured sync #4 (Neon Probes P1..P5 & P9): AGENTS.md no self-rollback, v1->v2 upgrade backfill, conflict suppression, U0->U1->U0 revert, sharded BFS flood & ipynb escaped secret', async () => {
+  const caseDir = path.join(TEST_TMP_ROOT, 'structured-sync-neon-probes');
+  const winHome = path.join(caseDir, 'win-home');
+  const macHome = path.join(caseDir, 'mac-home');
+  const vaultDir = path.join(caseDir, 'vault');
+  await fs.mkdir(path.join(winHome, 'soul-sync'), { recursive: true });
+  await fs.mkdir(path.join(macHome, 'soul-sync'), { recursive: true });
+  await fs.mkdir(vaultDir, { recursive: true });
+
+  await saveConfig(winHome, { deviceId: 'win-p', deviceLabel: 'WinP', platform: 'win32', vaultDir, encryptionEnabled: false });
+  await saveConfig(macHome, { deviceId: 'mac-p', deviceLabel: 'MacP', platform: 'darwin', vaultDir, encryptionEnabled: false });
+
+  // --- Probe P2: v1 -> v2 upgrade when BOTH devices have custom `U0` and legacy `global-state.json` (`baseSha` only, no `baseUserSha`) ---
+  const v1Text = [
+    '# U0 团队公共基准准则',
+    '',
+    '<!-- dsh-soul-sync:cross-os-rules:v1 -->',
+    '## 旧版 v1 规则块',
+    '<!-- /dsh-soul-sync:cross-os-rules:v1 -->',
+    '',
+  ].join('\n');
+  const winV1Vault = new VaultStore({ vaultDir, deviceId: 'win-p', platform: 'win32' });
+  const v1Blob = await winV1Vault.putBlob(Buffer.from(v1Text, 'utf8'));
+  const v1Commit = await winV1Vault.publishCommit('global', 'AGENTS.md', {
+    file: 'AGENTS.md',
+    sha256: v1Blob.sha256,
+    storageKey: v1Blob.storageKey,
+    size: v1Blob.size,
+    deviceLabel: 'WinP',
+  });
+  await fs.writeFile(path.join(winHome, 'AGENTS.md'), v1Text, 'utf8');
+  await fs.writeFile(path.join(macHome, 'AGENTS.md'), v1Text, 'utf8');
+  await writeFileAtomic(
+    path.join(winHome, 'soul-sync', 'global-state.json'),
+    JSON.stringify({ baseSha: v1Blob.sha256, lastPublishedSha: v1Blob.sha256, lastPulledCommits: {} }),
+  );
+  await writeFileAtomic(
+    path.join(macHome, 'soul-sync', 'global-state.json'),
+    JSON.stringify({ baseSha: v1Blob.sha256, lastPublishedSha: null, lastPulledCommits: { 'win-p': v1Commit.filename } }),
+  );
+  // Even if `install-mac.sh` / `self-updater.js` ALREADY ran `ensureGlobalAgentsRules(macHome)` before DSH booted:
+  await ensureGlobalAgentsRules(macHome);
+
+  const winCtrl = new SoulSyncController(null, { dshHome: winHome, platform: 'win32', minQuietMs: 0, pollIntervalMs: 0 });
+  const macCtrl = new SoulSyncController(null, { dshHome: macHome, platform: 'darwin', minQuietMs: 0, pollIntervalMs: 0 });
+  await winCtrl.reloadConfig();
+  await macCtrl.reloadConfig();
+
+  // Win upgrades & edits `U0 -> U1` and syncs
+  await fs.writeFile(path.join(winHome, 'AGENTS.md'), `# U1 Win新编辑\n\n${v1Text}`, 'utf8');
+  const winUpRes = await winCtrl.syncGlobalAgentsMd();
+  assert.equal(winUpRes.published, true);
+  assert.equal(winUpRes.conflict, false);
+
+  // Mac (unmodified `U0`, even after `ensureGlobalAgentsRules` rewrote managed block!) syncs -> MUST pull `U1` with ZERO false conflict!
+  const macUpRes = await macCtrl.syncGlobalAgentsMd();
+  assert.equal(macUpRes.conflict, false, 'Probe P2: v1->v2 upgraded Mac with unmodified U0 must NOT false-conflict');
+  assert.equal(macUpRes.pulled, true, 'Probe P2: Mac must pull Win U1');
+  assert.equal(macUpRes.published, false, 'Probe P2: Mac must NOT publish stale U0');
+  assert.match(await fs.readFile(path.join(macHome, 'AGENTS.md'), 'utf8'), /# U1 Win新编辑/);
+
+  // --- Probe P1: Subsequent sync on Mac after local edit MUST NOT self-rollback to Win's older commit! ---
+  const macCur = await fs.readFile(path.join(macHome, 'AGENTS.md'), 'utf8');
+  await fs.writeFile(path.join(macHome, 'AGENTS.md'), macCur.replace('# U1 Win新编辑', '# U2 Mac二次编辑'), 'utf8');
+  const macEdit1 = await macCtrl.syncGlobalAgentsMd();
+  assert.equal(macEdit1.published, true);
+  const macEdit2 = await macCtrl.syncGlobalAgentsMd();
+  assert.equal(macEdit2.pulled, false, 'Probe P1: already-pulled peer commit must NOT overwrite newer local published edit');
+  assert.match(await fs.readFile(path.join(macHome, 'AGENTS.md'), 'utf8'), /# U2 Mac二次编辑/);
+
+  // --- Probe P4: Revert `U1 -> U2 -> U1` MUST publish cleanly! ---
+  const winPullU2 = await winCtrl.syncGlobalAgentsMd();
+  assert.equal(winPullU2.pulled, true);
+  assert.match(await fs.readFile(path.join(winHome, 'AGENTS.md'), 'utf8'), /# U2 Mac二次编辑/);
+  const winU2Text = await fs.readFile(path.join(winHome, 'AGENTS.md'), 'utf8');
+  await fs.writeFile(path.join(winHome, 'AGENTS.md'), winU2Text.replace('# U2 Mac二次编辑', '# U1 Win新编辑'), 'utf8');
+  const winRevert = await winCtrl.syncGlobalAgentsMd();
+  assert.equal(winRevert.published, true, 'Probe P4: reverting back to a previously published user body must still publish');
+  const macPullRevert = await macCtrl.syncGlobalAgentsMd();
+  assert.equal(macPullRevert.pulled, true);
+  assert.match(await fs.readFile(path.join(macHome, 'AGENTS.md'), 'utf8'), /# U1 Win新编辑/);
+
+  // --- Probe P3: Genuine 2-sided conflict MUST suppress auto-publish so NEITHER side's edit is silently overwritten! ---
+  const winBase = await fs.readFile(path.join(winHome, 'AGENTS.md'), 'utf8');
+  const macBase = await fs.readFile(path.join(macHome, 'AGENTS.md'), 'utf8');
+  await fs.writeFile(path.join(winHome, 'AGENTS.md'), winBase.replace('# U1 Win新编辑', '# U_WIN_CONFLICT'), 'utf8');
+  await fs.writeFile(path.join(macHome, 'AGENTS.md'), macBase.replace('# U1 Win新编辑', '# U_MAC_CONFLICT'), 'utf8');
+  const winConfPub = await winCtrl.syncGlobalAgentsMd();
+  assert.equal(winConfPub.published, true);
+  const macConfSync = await macCtrl.syncGlobalAgentsMd();
+  assert.equal(macConfSync.conflict, true, 'Probe P3: Mac must detect genuine 2-sided user body conflict');
+  assert.equal(macConfSync.published, false, 'Probe P3: Mac must NOT auto-publish during conflict');
+  const winNextPoll = await winCtrl.syncGlobalAgentsMd();
+  assert.equal(winNextPoll.pulled, false);
+  assert.match(await fs.readFile(path.join(winHome, 'AGENTS.md'), 'utf8'), /# U_WIN_CONFLICT/, 'Probe P3: Win edit must survive!');
+  assert.match(await fs.readFile(path.join(macHome, 'AGENTS.md'), 'utf8'), /# U_MAC_CONFLICT/, 'Probe P3: Mac edit must survive!');
+
+  await winCtrl.dispose();
+  await macCtrl.dispose();
+
+  // --- Probe P5: Sharded directory (`sec_filings/TICKER_001/10k.htm .. TICKER_035/10k.htm`) BFS flood detection ---
+  const shardedWs = path.join(caseDir, 'sharded-ws');
+  const shardedHome = path.join(caseDir, 'sharded-home');
+  const shardedVault = new VaultStore({ vaultDir: path.join(caseDir, 'sharded-vault'), deviceId: 'win-s', platform: 'win32' });
+  for (let i = 1; i <= 35; i += 1) {
+    const tickerDir = path.join(shardedWs, 'sec_filings', `TICKER_${String(i).padStart(3, '0')}`);
+    await fs.mkdir(tickerDir, { recursive: true });
+    await fs.writeFile(path.join(tickerDir, '10k.htm'), `<html>Filing ${i}</html>`, 'utf8');
+    if (i <= 20) {
+      await recordDeliverableCandidate(shardedHome, 'sec-ws', shardedWs, `sec_filings/TICKER_${String(i).padStart(3, '0')}/10k.htm`, 'tool');
+    }
+  }
+  const shardedPush = await pushWorkspaceDeliverables({
+    dshHome: shardedHome,
+    vault: shardedVault,
+    workspaceId: 'sec-ws',
+    workspaceRoot: shardedWs,
+    deviceLabel: 'WinS',
+    minQuietMs: 0,
+  });
+  assert.equal(Object.keys(shardedPush.tree).length, 0, 'Probe P5: sharded >30 .htm subdirectories must trip BFS flood detector');
+  assert.ok(shardedPush.floodSkippedDirs.some((d) => d.dir.toLowerCase() === 'sec_filings'));
+
+  // --- Probe P9: `.ipynb` JSON-escaped `\"` secret assignment + `outputs/data/raw_vs_adjusted` visibility without `INDEX.md` ---
+  await fs.mkdir(path.join(shardedWs, 'outputs', 'data', 'raw_vs_adjusted'), { recursive: true });
+  await fs.writeFile(
+    path.join(shardedWs, 'outputs', 'escaped_key.ipynb'),
+    '{"cells":[{"cell_type":"code","source":["WIND_API_KEY = \\"my_wind_secret_token_9876543210\\""]}]}',
+    'utf8',
+  );
+  const ipynbEscaped = await inspectWorkspaceFile({
+    workspaceRoot: shardedWs,
+    relativePath: 'outputs/escaped_key.ipynb',
+    minQuietMs: 0,
+  });
+  assert.equal(ipynbEscaped.ok, false, 'Probe P9: JSON-escaped quote secret assignment inside .ipynb must be caught');
+  assert.equal(ipynbEscaped.reason, 'secret-detected');
+
+  await fs.writeFile(path.join(shardedWs, 'outputs', 'data', 'raw_vs_adjusted', 'panel.parquet'), buildValidParquetBytes(128));
+  const noIdxAssets = await buildWorkspaceReadyAssetsBlock(shardedWs);
+  assert.match(noIdxAssets, /outputs\/data\/raw_vs_adjusted\/panel\.parquet/, 'Probe P9: raw_* inside outputs/data/ must NOT be hidden');
+  assert.doesNotMatch(noIdxAssets, /INDEX\.md/, 'Probe P9: must not tell model to read outputs/INDEX.md when absent');
+
+  // --- Probe ATTACK-1a: Brand-new paired machine hits first-sync conflict (`baseUserSha === null`), then user manually merges -> MUST publish! ---
+  const a1VaultDir = path.join(caseDir, 'attack-1a-vault');
+  const a1WinHome = path.join(caseDir, 'attack-1a-win');
+  const a1MacHome = path.join(caseDir, 'attack-1a-mac');
+  await fs.mkdir(a1WinHome, { recursive: true });
+  await fs.mkdir(a1MacHome, { recursive: true });
+  await fs.mkdir(a1VaultDir, { recursive: true });
+  await saveConfig(a1WinHome, { deviceId: 'a1-win', deviceLabel: 'A1Win', platform: 'win32', vaultDir: a1VaultDir });
+  await saveConfig(a1MacHome, { deviceId: 'a1-mac', deviceLabel: 'A1Mac', platform: 'darwin', vaultDir: a1VaultDir });
+  await fs.writeFile(path.join(a1WinHome, 'AGENTS.md'), '# Rule W1\n', 'utf8');
+  await fs.writeFile(path.join(a1MacHome, 'AGENTS.md'), '# Rule M1\n', 'utf8');
+
+  const a1WinCtrl = new SoulSyncController(null, { dshHome: a1WinHome, platform: 'win32', minQuietMs: 0, pollIntervalMs: 0 });
+  const a1MacCtrl = new SoulSyncController(null, { dshHome: a1MacHome, platform: 'darwin', minQuietMs: 0, pollIntervalMs: 0 });
+  await a1WinCtrl.reloadConfig();
+  await a1MacCtrl.reloadConfig();
+  await a1WinCtrl.syncGlobalAgentsMd();
+  const a1FirstConflict = await a1MacCtrl.syncGlobalAgentsMd();
+  assert.equal(a1FirstConflict.conflict, true);
+  assert.equal(a1FirstConflict.published, false);
+
+  const a1MacCur = await fs.readFile(path.join(a1MacHome, 'AGENTS.md'), 'utf8');
+  await fs.writeFile(path.join(a1MacHome, 'AGENTS.md'), a1MacCur.replace('# Rule M1', '# Merged W1 + M1'), 'utf8');
+  const a1AfterManualMerge = await a1MacCtrl.syncGlobalAgentsMd();
+  assert.equal(a1AfterManualMerge.published, true, 'ATTACK-1a: manual merge after initial conflict must publish cleanly');
+
+  // --- Probe ATTACK-1b: Unhydrated peer blob MUST defer local auto-publish so later hydration preserves 3-way conflict! ---
+  const a1WinPullMerged = await a1WinCtrl.syncGlobalAgentsMd();
+  assert.equal(a1WinPullMerged.pulled, true);
+  const macMergedText = await fs.readFile(path.join(a1MacHome, 'AGENTS.md'), 'utf8');
+  await fs.writeFile(path.join(a1MacHome, 'AGENTS.md'), macMergedText.replace('# Merged W1 + M1', '# Mac Unhydrated Edit'), 'utf8');
+  await a1MacCtrl.syncGlobalAgentsMd();
+
+  // Temporarily hide the newly published Mac blob to simulate pending iCloud/OneDrive hydration
+  const macCommitsList = await a1WinCtrl.vault.listCommits('global', { targetId: 'AGENTS.md', includeSelf: false });
+  const latestMacPayload = macCommitsList.commits[macCommitsList.commits.length - 1].payload;
+  const macBlobPath = a1WinCtrl.vault._blobPath(latestMacPayload.storageKey);
+  const savedMacBlobBytes = await fs.readFile(macBlobPath);
+  await fs.rm(macBlobPath, { force: true });
+
+  const winMergedText = await fs.readFile(path.join(a1WinHome, 'AGENTS.md'), 'utf8');
+  await fs.writeFile(path.join(a1WinHome, 'AGENTS.md'), winMergedText.replace('# Merged W1 + M1', '# Win Offline Edit'), 'utf8');
+  const winWhileUnhydrated = await a1WinCtrl.syncGlobalAgentsMd();
+  assert.equal(winWhileUnhydrated.published, false, 'ATTACK-1b: must defer auto-publish while unprocessed peer commit blob is unhydrated');
+
+  // Now cloud drive finishes hydrating Mac's blob -> Win detects genuine 2-sided conflict and preserves `# Win Offline Edit`!
+  await fs.writeFile(macBlobPath, savedMacBlobBytes);
+  const winAfterHydrated = await a1WinCtrl.syncGlobalAgentsMd();
+  assert.equal(winAfterHydrated.conflict, true, 'ATTACK-1b: once hydrated, Win must detect 2-sided conflict');
+  assert.equal(winAfterHydrated.pulled, false);
+  assert.match(await fs.readFile(path.join(a1WinHome, 'AGENTS.md'), 'utf8'), /# Win Offline Edit/, 'ATTACK-1b: Win edit must NOT be overwritten');
+
+  await a1WinCtrl.dispose();
+  await a1MacCtrl.dispose();
 });
